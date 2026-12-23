@@ -18,7 +18,7 @@
  */
 
 defined('_JEXEC') or die('Restricted access');
-define('CRYPTOPAY_VIRTUEMART_EXTENSION_VERSION', '1.0.0');
+define('CRYPTOPAY_VIRTUEMART_EXTENSION_VERSION', '1.0.1');
 
 if (!class_exists('vmPSPlugin'))
     require(JPATH_VM_PLUGINS . DS . 'vmpsplugin.php');
@@ -196,45 +196,72 @@ class plgVmPaymentCryptopay extends vmPSPlugin
         $request = file_get_contents('php://input');
         $body = json_decode($request, true);
 
-        if (!isset($body) || $body['type'] != 'Invoice') {
+        if (!isset($body['type'], $body['data']) || $body['type'] != 'Invoice') {
             return NULL;
         }
 
         $data = $body['data'];
-        $virtuemartOrderId = str_replace(
-            'virtuemart_order_',
-            '',
-            'virtuemart_order_' . $data['custom_id']
-        );
+        if (!isset($data['custom_id']) || !is_string($data['custom_id'])
+            || !preg_match('/^virtuemart_order_([1-9][0-9]*)(?:_([0-9a-f]{32}))?$/D', $data['custom_id'], $matches)) {
+            return NULL;
+        }
+        $virtuemartOrderId = (int) $matches[1];
+        $token = isset($matches[2]) ? $matches[2] : '';
+
+        if (!$this->lockOrder($virtuemartOrderId)) {
+            $this->respondError(500, 'Webhook receive error.');
+        }
 
         $modelOrder = VmModel::getModel('orders');
         $order = $modelOrder->getOrder($virtuemartOrderId);
 
-        if (!$order) {
+        if (empty($order['details']['BT'])) {
             return NULL;
         }
         $method = $this->getVmPluginMethod($order['details']['BT']->virtuemart_paymentmethod_id);
 
-        if (!$this->validateCallback($request, $_SERVER['HTTP_X_CRYPTOPAY_SIGNATURE'], $method)) {
+        if (!$method || !$this->selectedThisElement($method->payment_element)) {
             return NULL;
         }
 
-        if (!$this->selectedThisElement($method->payment_element)) {
+        $signature = isset($_SERVER['HTTP_X_CRYPTOPAY_SIGNATURE']) ? $_SERVER['HTTP_X_CRYPTOPAY_SIGNATURE'] : '';
+        if (!$this->validateCallback($request, $signature, $method)) {
+            $this->respondError(403, 'Webhook validation failed.');
+        }
+
+        if (!isset($data['status'])) {
             return NULL;
         }
 
+        // Orders without a stored payment were sent to Cryptopay by version 1.0.0, without a token
+        $isLegacy = $token === '' && !$this->getDataByOrderId($virtuemartOrderId);
+        if (!$isLegacy && !$this->isTokenValid($order, $token)) {
+            return NULL;
+        }
+
+        // The order gets the pending status before the redirect, a late "new" must not roll back a paid order
         if ($data['status'] == 'new') {
-            $this->updateOrderStatus($method->pending_status, $virtuemartOrderId, $order);
             return NULL;
         }
 
-        if ($data['status'] == 'completed' || $data['status'] == 'unresolved' && $data['status_context'] == 'overpaid') {
-            $this->updateOrderStatus($method->paid_status, $virtuemartOrderId, $order);
+        $isOverpaid = isset($data['status_context']) && $data['status_context'] == 'overpaid';
+        if ($data['status'] == 'completed' || $data['status'] == 'unresolved' && $isOverpaid) {
+            if (!$this->validateAmount($order, $method, $data)) {
+                $this->rejectAmount($order, $method, $data);
+                return NULL;
+            }
+            // A repeated callback must not roll back an order that is already being processed
+            if (!$this->wasPaid($order, $method)) {
+                $this->updateOrderStatus($method->paid_status, $virtuemartOrderId, $order);
+            }
             return NULL;
         }
 
         if ($data['status'] == 'cancelled' || $data['status'] == 'refunded' || $data['status'] == 'unresolved') {
-            $this->updateOrderStatus($method->canceled_status, $virtuemartOrderId, $order);
+            // Only a refund may cancel an order that is already paid
+            if ($data['status'] == 'refunded' || $this->isPending($order, $method)) {
+                $this->updateOrderStatus($method->canceled_status, $virtuemartOrderId, $order);
+            }
             return NULL;
         }
 
@@ -271,20 +298,40 @@ class plgVmPaymentCryptopay extends vmPSPlugin
         $orderModel['customer_notified'] = 1;
         $modelOrder->updateStatusForOneOrder($orderID, $orderModel, true);
 
-        $currency_code_3 = shopFunctions::getCurrencyByID($method->currency_id, 'currency_code_3');
+        list($totalInCurrency, $currency_code_3) = $this->getInvoiceAmount($order, $method);
 
-        $paymentCurrency = CurrencyDisplay::getInstance($method->currency_id);
-        $totalInCurrency = round($paymentCurrency->convertCurrencyTo($method->currency_id, $order['details']['BT']->order_total, false), 2);
+        // The callback is compared with this amount, the exchange rate may change before it comes
+        $this->storePSPluginInternalData(array(
+            'virtuemart_order_id' => $orderID,
+            'order_number' => $order['details']['BT']->order_number,
+            'virtuemart_paymentmethod_id' => $order['details']['BT']->virtuemart_paymentmethod_id,
+            'payment_name' => $method->payment_name,
+            'payment_order_total' => $totalInCurrency,
+            'payment_currency' => $currency_code_3
+        ));
+
+        // Without the saved amount the payment could not be checked when the callback comes
+        $payment = $this->getDataByOrderId($orderID);
+        if (!$payment || $payment->payment_currency !== $currency_code_3
+            || abs($payment->payment_order_total - $totalInCurrency) > 0.00001) {
+            $this->logInfo('Cryptopay: the invoice amount was not saved (order ' . $orderID . ')', 'error', true);
+            $app = JFactory::getApplication();
+            $app->enqueueMessage('The payment could not be started, please contact the shop', 'error');
+            $app->redirect(JRoute::_('index.php?option=com_virtuemart&view=cart', false));
+            return false;
+        }
+
+        $token = $this->getOrderToken($order);
 
         $params = array(
-            'customId' => 'virtuemart_order_' . $orderID,
+            'customId' => 'virtuemart_order_' . $orderID . '_' . $token,
             'widgetKey' => $method->widget_key,
             'isShowQr' => $method->qr_code == 1 ? 'true' : 'false',
             'theme' => $method->theme,
             'priceCurrency' => $currency_code_3,
             'priceAmount' => $totalInCurrency,
             'successRedirectUrl' => (JROUTE::_(JURI::root() . 'index.php?option=com_virtuemart&view=pluginresponse&task=pluginresponsereceived&on=' . $order['details']['BT']->order_number . '&pm=' . $order['details']['BT']->virtuemart_paymentmethod_id)),
-            'unsuccessRedirectUrl' => (JROUTE::_(JURI::root() . 'index.php?option=com_virtuemart&view=pluginresponse&task=pluginUserPaymentCancel&on=' . $orderID . '&pm=' . $order['details']['BT']->virtuemart_paymentmethod_id))
+            'unsuccessRedirectUrl' => (JROUTE::_(JURI::root() . 'index.php?option=com_virtuemart&view=pluginresponse&task=pluginUserPaymentCancel&on=' . $orderID . '&pm=' . $order['details']['BT']->virtuemart_paymentmethod_id . '&token=' . $token))
         );
 
         $redirectUrl = $method->environment == 'sandbox'
@@ -319,9 +366,82 @@ class plgVmPaymentCryptopay extends vmPSPlugin
     {
         if (!class_exists('VirtueMartModelOrders'))
             require(JPATH_VM_ADMINISTRATOR . DS . 'models' . DS . 'orders.php');
-        $orderId = vRequest::getVar('on');
-        $this->handlePaymentUserCancel($orderId);
+        $orderId = vRequest::getInt('on');
+        if (!$orderId || !$this->lockOrder($orderId)) {
+            return NULL;
+        }
+
+        $order = VmModel::getModel('orders')->getOrder($orderId);
+        if (empty($order['details']['BT'])) {
+            return NULL;
+        }
+
+        // VirtueMart calls this for every payment plugin, so the order may belong to another one
+        $method = $this->getVmPluginMethod($order['details']['BT']->virtuemart_paymentmethod_id);
+        if (!$method || !$this->selectedThisElement($method->payment_element)) {
+            return NULL;
+        }
+
+        // The order id can be guessed, and a paid order must not be changed by a link
+        if ($this->isTokenValid($order, vRequest::getCmd('token', '')) && $this->isPending($order, $method)) {
+            $this->handlePaymentUserCancel($orderId);
+        }
         return true;
+    }
+
+    /**
+     * Two callbacks may come at the same moment. The second one waits here and then reads
+     * the order already changed by the first one. The lock is released when the request ends.
+     */
+    private function lockOrder($orderId)
+    {
+        $db = JFactory::getDbo();
+        $name = 'cryptopay_' . md5(JFactory::getConfig()->get('db') . $db->getPrefix() . (int) $orderId);
+        $db->setQuery('SELECT GET_LOCK(' . $db->quote($name) . ', 10)');
+        return (bool) $db->loadResult();
+    }
+
+    /**
+     * An error code makes a rejected callback visible in the callback history
+     */
+    private function respondError($code, $message)
+    {
+        http_response_code($code);
+        exit($message);
+    }
+
+    /**
+     * The order password itself must not be sent: it gives access to the guest order page
+     */
+    private function getOrderToken($order)
+    {
+        $details = $order['details']['BT'];
+        return substr(hash_hmac('sha256', 'cryptopay_' . $details->virtuemart_order_id, (string) $details->order_pass), 0, 32);
+    }
+
+    private function isTokenValid($order, $token)
+    {
+        // Without a password the token could be calculated by anyone
+        return !empty($order['details']['BT']->order_pass)
+            && hash_equals($this->getOrderToken($order), (string) $token);
+    }
+
+    /**
+     * The current status is not enough: a paid order may already be shipped or refunded
+     */
+    private function wasPaid($order, $method)
+    {
+        foreach ($order['history'] as $record) {
+            if ($record->order_status_code === $method->paid_status) {
+                return true;
+            }
+        }
+        return $order['details']['BT']->order_status === $method->paid_status;
+    }
+
+    private function isPending($order, $method)
+    {
+        return $order['details']['BT']->order_status === $method->pending_status;
     }
 
     /**
@@ -329,20 +449,87 @@ class plgVmPaymentCryptopay extends vmPSPlugin
      */
     private function validateCallback($body, $signature, $method)
     {
-        $callbackSecret = $method->callback_secret;
+        $callbackSecret = (string) $method->callback_secret;
+        // With an empty secret anyone could sign a callback with any amount
+        if (trim($callbackSecret) === '') {
+            return false;
+        }
         $expected = hash_hmac('sha256', $body, $callbackSecret);
-        return $expected === $signature;
+        return hash_equals($expected, (string) $signature);
+    }
+
+    /**
+     * Order total in the currency of the payment method
+     * @return array amount and currency code
+     */
+    private function getInvoiceAmount($order, $method)
+    {
+        $currencyId = $method->currency_id;
+        if (empty($currencyId)) {
+            // No currency is chosen in the payment method, so the total stays in the vendor currency
+            $this->getPaymentCurrency($method);
+            $currencyId = $method->payment_currency;
+        }
+
+        $currency = CurrencyDisplay::getInstance($currencyId);
+        $total = $currency->convertCurrencyTo($currencyId, $order['details']['BT']->order_total, false);
+
+        return array(round($total, 2), shopFunctions::getCurrencyByID($currencyId, 'currency_code_3'));
+    }
+
+    /**
+     * The invoice amount comes from the buyer's browser, so it must be compared with the order
+     */
+    private function validateAmount($order, $method, $data)
+    {
+        if (!isset($data['price_amount'], $data['price_currency']) || !is_numeric($data['price_amount'])) {
+            return false;
+        }
+
+        $payment = $this->getDataByOrderId($order['details']['BT']->virtuemart_order_id);
+        if ($payment && !empty($payment->payment_currency)) {
+            $total = $payment->payment_order_total;
+            $currency = $payment->payment_currency;
+        } else {
+            // The order was sent to Cryptopay by a version that did not store the amount
+            list($total, $currency) = $this->getInvoiceAmount($order, $method);
+        }
+
+        return $currency === $data['price_currency']
+            && (float) $total <= (float) $data['price_amount'] + 0.000001;
+    }
+
+    /**
+     * Only a pending order is canceled: a fake invoice must not affect an order that is already paid
+     */
+    private function rejectAmount($order, $method, $data)
+    {
+        $amount = isset($data['price_amount']) ? (float) $data['price_amount'] : '-';
+        $currency = isset($data['price_currency'])
+            ? preg_replace('/[^A-Za-z0-9]/', '', (string) $data['price_currency'])
+            : '-';
+        $message = 'Cryptopay: invoice amount ' . $amount . ' ' . $currency
+            . ' does not match the order, check the payment manually';
+        $orderId = $order['details']['BT']->virtuemart_order_id;
+
+        $this->logInfo($message . ' (order ' . $orderId . ')', 'error', true);
+
+        if ($this->isPending($order, $method)) {
+            $order['comments'] = $message;
+            // The comment is for the shop, so the customer does not get it by email
+            $this->updateOrderStatus($method->canceled_status, $orderId, $order, 0);
+        }
     }
 
     /**
      * Update order status
      */
-    private function updateOrderStatus($status, $virtuemartOrderId, $order)
+    private function updateOrderStatus($status, $virtuemartOrderId, $order, $notifyCustomer = 1)
     {
         $modelOrder = new VirtueMartModelOrders();
         $order['order_status'] = $status;
         $order['virtuemart_order_id'] = $virtuemartOrderId;
-        $order['customer_notified'] = 1;
+        $order['customer_notified'] = $notifyCustomer;
 
         $modelOrder->updateStatusForOneOrder($virtuemartOrderId, $order, true);
     }

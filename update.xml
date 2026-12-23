@@ -12,6 +12,7 @@
         <downloads>
             <downloadurl type="full" format="zip">https://github.com/cryptopay-dev/cryptopay-virtuemart-payment-plugin/releases/download/1.0.1/cryptopay-virtuemart-1.0.1.zip</downloadurl>
         </downloads>
+        <sha512>e27a0da642ca5c0ea05bbe364eabe5ba17fef175be7958614d671d65bcd8ab770b2b871a6b35742e11afcad20e3e8bd62a960041a51eb1e2f0bede1ab4a51eda</sha512>
         <tags>
             <tag>stable</tag>
         </tags>

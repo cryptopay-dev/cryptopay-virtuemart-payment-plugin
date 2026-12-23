@@ -196,7 +196,7 @@ class plgVmPaymentCryptopay extends vmPSPlugin
         $request = file_get_contents('php://input');
         $body = json_decode($request, true);
 
-        if (!isset($body) || $body['type'] != 'Invoice') {
+        if (!isset($body['type'], $body['data']) || $body['type'] != 'Invoice') {
             return NULL;
         }
 
@@ -208,6 +208,10 @@ class plgVmPaymentCryptopay extends vmPSPlugin
         $virtuemartOrderId = (int) $matches[1];
         $token = isset($matches[2]) ? $matches[2] : '';
 
+        if (!$this->lockOrder($virtuemartOrderId)) {
+            $this->respondError(500, 'Webhook receive error.');
+        }
+
         $modelOrder = VmModel::getModel('orders');
         $order = $modelOrder->getOrder($virtuemartOrderId);
 
@@ -216,11 +220,16 @@ class plgVmPaymentCryptopay extends vmPSPlugin
         }
         $method = $this->getVmPluginMethod($order['details']['BT']->virtuemart_paymentmethod_id);
 
-        if (!$this->validateCallback($request, $_SERVER['HTTP_X_CRYPTOPAY_SIGNATURE'], $method)) {
+        if (!$method || !$this->selectedThisElement($method->payment_element)) {
             return NULL;
         }
 
-        if (!$this->selectedThisElement($method->payment_element)) {
+        $signature = isset($_SERVER['HTTP_X_CRYPTOPAY_SIGNATURE']) ? $_SERVER['HTTP_X_CRYPTOPAY_SIGNATURE'] : '';
+        if (!$this->validateCallback($request, $signature, $method)) {
+            $this->respondError(403, 'Webhook validation failed.');
+        }
+
+        if (!isset($data['status'])) {
             return NULL;
         }
 
@@ -235,7 +244,8 @@ class plgVmPaymentCryptopay extends vmPSPlugin
             return NULL;
         }
 
-        if ($data['status'] == 'completed' || $data['status'] == 'unresolved' && $data['status_context'] == 'overpaid') {
+        $isOverpaid = isset($data['status_context']) && $data['status_context'] == 'overpaid';
+        if ($data['status'] == 'completed' || $data['status'] == 'unresolved' && $isOverpaid) {
             if (!$this->validateAmount($order, $method, $data)) {
                 $this->rejectAmount($order, $method, $data);
                 return NULL;
@@ -300,6 +310,17 @@ class plgVmPaymentCryptopay extends vmPSPlugin
             'payment_currency' => $currency_code_3
         ));
 
+        // Without the saved amount the payment could not be checked when the callback comes
+        $payment = $this->getDataByOrderId($orderID);
+        if (!$payment || $payment->payment_currency !== $currency_code_3
+            || abs($payment->payment_order_total - $totalInCurrency) > 0.00001) {
+            $this->logInfo('Cryptopay: the invoice amount was not saved (order ' . $orderID . ')', 'error', true);
+            $app = JFactory::getApplication();
+            $app->enqueueMessage('The payment could not be started, please contact the shop', 'error');
+            $app->redirect(JRoute::_('index.php?option=com_virtuemart&view=cart', false));
+            return false;
+        }
+
         $token = $this->getOrderToken($order);
 
         $params = array(
@@ -346,7 +367,7 @@ class plgVmPaymentCryptopay extends vmPSPlugin
         if (!class_exists('VirtueMartModelOrders'))
             require(JPATH_VM_ADMINISTRATOR . DS . 'models' . DS . 'orders.php');
         $orderId = vRequest::getInt('on');
-        if (!$orderId) {
+        if (!$orderId || !$this->lockOrder($orderId)) {
             return NULL;
         }
 
@@ -366,6 +387,27 @@ class plgVmPaymentCryptopay extends vmPSPlugin
             $this->handlePaymentUserCancel($orderId);
         }
         return true;
+    }
+
+    /**
+     * Two callbacks may come at the same moment. The second one waits here and then reads
+     * the order already changed by the first one. The lock is released when the request ends.
+     */
+    private function lockOrder($orderId)
+    {
+        $db = JFactory::getDbo();
+        $name = 'cryptopay_' . md5(JFactory::getConfig()->get('db') . $db->getPrefix() . (int) $orderId);
+        $db->setQuery('SELECT GET_LOCK(' . $db->quote($name) . ', 10)');
+        return (bool) $db->loadResult();
+    }
+
+    /**
+     * An error code makes a rejected callback visible in the callback history
+     */
+    private function respondError($code, $message)
+    {
+        http_response_code($code);
+        exit($message);
     }
 
     /**
@@ -413,7 +455,7 @@ class plgVmPaymentCryptopay extends vmPSPlugin
             return false;
         }
         $expected = hash_hmac('sha256', $body, $callbackSecret);
-        return $expected === $signature;
+        return hash_equals($expected, (string) $signature);
     }
 
     /**

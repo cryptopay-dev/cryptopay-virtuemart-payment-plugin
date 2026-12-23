@@ -64,4 +64,8 @@
             </fieldset>
         </fields>
     </vmconfig>
+
+    <updateservers>
+        <server type="extension" name="Cryptopay for VirtueMart">https://raw.githubusercontent.com/cryptopay-dev/cryptopay-virtuemart-payment-plugin/master/update.xml</server>
+    </updateservers>
 </extension>

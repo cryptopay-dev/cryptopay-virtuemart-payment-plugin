@@ -2,12 +2,12 @@
 
 <extension version="3.0" type="plugin" group="vmpayment" method="upgrade">
     <name>VM Payment - Cryptocurrency Payments via Cryptopay</name>
-    <creationDate>August 1 2022</creationDate>
+    <creationDate>December 23 2026</creationDate>
     <author>Cryptopay</author>
     <authorUrl>https://www.cryptopay.me</authorUrl>
     <copyright>Copyright (C) 2022</copyright>
     <license>http://opensource.org/licenses/MIT</license>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
     <description>Cryptopay Payment Plugin</description>
 
     <languages>
@@ -64,10 +64,4 @@
             </fieldset>
         </fields>
     </vmconfig>
-
-    <updateservers>
-        <server type="extension" name="VirtueMart plg_vmpayment_cryptopay Update Site">
-            <![CDATA[http://virtuemart.net/releases/vm3/plg_vmpayment_cryptopay_update.xml]]>
-        </server>
-    </updateservers>
 </extension>
